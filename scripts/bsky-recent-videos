@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+
+# Produce a post count hourly histogram where count exceeds a threshold
+# in order to check for missing or stale jetstream data.
+
+# set -x
+set -euo pipefail
+
+declare -a cmd
+declare -a args
+cfg_db="data/recent.parquet"
+cfg_limit="10"
+cfg_script_name="$(basename "$0")"
+
+usage() {
+    printf "Create a time histogram for sqlite and parquet files\n\n"
+    printf "usage: %s\n" "$cfg_script_name"
+    printf "  --db    <file.db>  Specify source database [default: %s]\n" "$cfg_db"
+    printf "  --limit <n>        Limit results [default: %s]\n" "$cfg_limit"
+    exit 1
+}
+
+while (($# > 0)); do
+    case $1 in
+        --help)
+            usage
+            ;;
+        --db)
+            cfg_db=$2
+            shift 2
+            ;;
+        --limit)
+            cfg_limit=$2
+            shift 2
+            ;;
+        *)
+            args+=("$1")
+            shift
+            ;;
+    esac
+done
+
+build_attach_query() {
+    local query
+    
+    case $cfg_db in
+        *.sqlite|*.sqlite3)
+            read -r -d '' query <<-SQL || true
+                -- source SQLite
+                attach '$cfg_db' as js (read_only);
+                create view posts as select * from js.posts;
+SQL
+            ;;
+        *.parquet)
+            read -r -d '' query <<-SQL || true
+                -- source Parquet
+                create view posts as select * from '$cfg_db';
+SQL
+            ;;
+        *)
+            printf "cannot attach database format\n" 1>&2
+            return 1
+            ;;
+    esac
+
+    printf "%s\n" "$query"
+}
+
+build_detach_query() {
+    local query
+
+    case $cfg_db in
+        *.sqlite|*.sqlite3)
+            read -r -d '' query <<-SQL || true
+                drop view posts;
+                detach js;
+SQL
+            ;;
+        *.parquet)
+            read -r -d '' query <<-SQL || true
+                drop view posts;
+SQL
+            ;;
+        *)
+            printf "cannot detach database format\n" 1>&2
+            return 1
+            ;;
+    esac
+
+    printf "%s\n" "$query"
+}
+
+build_full_query() {
+    local query
+
+    read -r -d '' query <<-SQL || true
+        $attach_query
+
+        with filtered as (
+            select count() as count,
+            any_value(json_extract(feedpost, '$.createdAt')::TIMESTAMP) as ts,
+            any_value(did)as did,
+            json_extract_string(feedpost, '\$.embed.video.ref.\$link') as link
+            from posts
+            where json_extract_string(feedpost, '\$.embed.\$type') = 'app.bsky.embed.video'
+            group by link
+        ),
+        clean as (
+            select ts,
+            'https://bsky.app/profile/' || did as did,
+            link
+            from filtered
+            where count = 1
+            -- and ts < ago('20 minutes')
+            -- and ts < current_localtimestamp()
+            order by ts desc
+        )
+        select replace(substring(ts::VARCHAR, 0, 20), ' ', 'T') as ts,
+            did,
+            link
+            from clean
+            limit '${cfg_limit}';
+    
+        $detach_query
+SQL
+
+    printf "%s\n" "$query"
+}
+
+# build into array
+attach_query="$(build_attach_query)"
+detach_query="$(build_detach_query)"
+mapfile -t full_query < <(build_full_query)
+
+cmd+=(duckdb -init /dev/null -json)
+"${cmd[@]}" < <(printf "%s\n" "${full_query[@]}") | jq -c '.[]'
