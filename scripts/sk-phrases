@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+sk --header-lines 3 --reverse --no-hscroll -imc "bsky-insight phrases --lowercase --verbose --limit 1000 --include {q}"

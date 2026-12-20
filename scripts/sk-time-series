@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+sk --reverse -imc "./scripts/time-series --interval '30 minutes' --period '24 hours' {q}"

@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+
+sk --case ignore --reverse --no-hscroll -mc "duckdb -json < sql/top_quote_posts.sql | jq -c '.[]'"
