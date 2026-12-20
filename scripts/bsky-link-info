@@ -4,13 +4,15 @@
 # in order to check for missing or stale jetstream data.
 
 # set -x
-set -euo pipefail
+set -eo pipefail
 
 declare -a cmd
 declare -a args
 cfg_db="${HOME}/bluerift/bsky-api/data/recent.parquet"
+cfg_interval="10 minutes"
 cfg_limit=""
 cfg_link=""
+cfg_period="1 hour"
 cfg_script_name="$(basename "$0")"
 
 limit_clause=""
@@ -32,8 +34,16 @@ while (($# > 0)); do
             cfg_db=$2
             shift 2
             ;;
+        --interval)
+            cfg_interval=$2
+            shift 2
+            ;;
         --limit)
             cfg_limit=$2
+            shift 2
+            ;;
+        --period)
+            cfg_period=$2
             shift 2
             ;;
         *)
@@ -44,6 +54,9 @@ while (($# > 0)); do
 done
 
 cfg_link=${args[0]}
+if [[ -z "$cfg_link" ]]; then
+    usage
+fi
 
 if [[ -n "$cfg_limit" ]]; then
     limit_clause="limit ${cfg_limit}";
@@ -102,11 +115,12 @@ SQL
 build_full_query() {
     local query
 
-    read -r -d '' query <<-SQL || true
+    read -r -d '' query_posts <<-SQL || true
         $attach_query
 
+        -- select '${cfg_link}' as link;
         select
-            substring(json_extract_string(feedpost, '$.createdAt')::TIMESTAMP::VARCHAR, 0, 17) as ts,
+            substring(json_extract_string(feedpost, '$.createdAt')::TIMESTAMPTZ::VARCHAR, 0, 17) as ts,
             substring(did, 8) as did,
             json_extract_string(feedpost, '$.text') as text
             from posts
@@ -118,7 +132,34 @@ build_full_query() {
         $detach_query
 SQL
 
-    printf "%s\n" "$query"
+    read -r -d '' query_series <<-SQL || true
+        $attach_query
+
+        with all_buckets as (
+            select unnest(
+                generate_series(
+                    time_bucket(interval '${cfg_interval}', now() - interval '${cfg_period}'),
+                    time_bucket(interval '${cfg_interval}', now()),
+                    interval '${cfg_interval}'
+                )
+            )
+            as bucket
+        ),
+        counts as (
+            select time_bucket(interval '${cfg_interval}', json_extract_string(feedpost, '$.createdAt')::TIMESTAMPTZ) as bucket, count(*) as count
+            from posts
+            where json_extract_string(feedpost, '$.embed.external.uri') like '%${cfg_link}%'
+            group by bucket
+        )
+        select all_buckets.bucket, coalesce(counts.count, 0) as count
+        from all_buckets
+        left join counts on all_buckets.bucket = counts.bucket
+        order by all_buckets.bucket;
+
+        $detach_query
+SQL
+
+    printf "%s\n" "$query_posts"
 }
 
 # build into array
